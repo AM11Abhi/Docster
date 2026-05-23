@@ -27,13 +27,13 @@ vectorstore = FAISS.load_local(
 )
 
 
-# Retriever
+# Retriever — fetch more candidates for better reranking
 retriever = vectorstore.as_retriever(
     search_type="mmr",
     search_kwargs={
-        "k": 4,
-        "fetch_k": 12,
-        "lambda_mult": 0.7
+        "k": 6,        # return top 6 (up from 4)
+        "fetch_k": 20, # consider more candidates
+        "lambda_mult": 0.65  # slightly more diversity
     }
 )
 
@@ -45,90 +45,135 @@ llm = ChatGroq(
 )
 
 
-# Clean question into keywords
-def extract_keywords(text):
+# ── Intent detection ──────────────────────────────────────────────────────────
 
+# Map action words to HTTP methods to prefer matching endpoints
+INTENT_METHOD_MAP = {
+    "create":   "POST",
+    "add":      "POST",
+    "make":     "POST",
+    "new":      "POST",
+    "submit":   "POST",
+    "send":     "POST",
+    "get":      "GET",
+    "fetch":    "GET",
+    "list":     "GET",
+    "retrieve": "GET",
+    "show":     "GET",
+    "find":     "GET",
+    "search":   "GET",
+    "update":   "POST",
+    "modify":   "POST",
+    "change":   "POST",
+    "edit":     "POST",
+    "delete":   "DELETE",
+    "remove":   "DELETE",
+    "cancel":   "DELETE",
+}
+
+def detect_intent_method(text):
+    """Return the HTTP method most likely intended by the question."""
     text = text.lower()
+    for word, method in INTENT_METHOD_MAP.items():
+        if word in text:
+            return method
+    return None
 
+
+# ── Keyword extraction ────────────────────────────────────────────────────────
+
+STOPWORDS = {
+    "how", "do", "i", "a", "an", "the", "is", "in", "to", "of", "for",
+    "and", "what", "can", "use", "with", "my", "me", "from", "on", "at",
+    "this", "that", "it", "be", "are", "was", "were", "will", "would",
+    "which", "when", "where", "who", "does", "should", "could", "using",
+    "via", "please", "show", "tell", "explain", "about", "get", "set",
+    "you", "we", "they", "have", "has", "had", "not", "by", "or",
+}
+
+def extract_keywords(text):
+    text = text.lower()
     words = re.findall(r'\w+', text)
-
-    stopwords = {
-        "how", "do", "i", "a", "the",
-        "is", "in", "to", "of", "for",
-        "and", "what"
-    }
-
-    keywords = [
-        word for word in words
-        if word not in stopwords
-    ]
-
-    return keywords
+    return [w for w in words if w not in STOPWORDS and len(w) > 2]
 
 
-# Score documents
-def score_document(doc, keywords):
+# ── Scoring ───────────────────────────────────────────────────────────────────
 
+def score_document(doc, keywords, intent_method=None):
+    """
+    Score a retrieved document for relevance.
+
+    Scoring breakdown:
+      +5 per keyword found in the endpoint path
+      +3 per keyword found in the summary
+      +1 per keyword found in the body text
+      +2 if the document's HTTP method matches the detected intent
+    """
     score = 0
 
     endpoint = doc.metadata.get("endpoint", "").lower()
-    summary = doc.metadata.get("summary", "").lower()
-
-    combined = endpoint + " " + summary
+    summary  = doc.metadata.get("summary", "").lower()
+    method   = doc.metadata.get("method", "")
+    content  = doc.page_content.lower()
 
     for keyword in keywords:
-
-        if keyword in combined:
+        if keyword in endpoint:
+            score += 5
+        if keyword in summary:
             score += 3
-
-        elif keyword in doc.page_content.lower():
+        if keyword in content:
             score += 1
+
+    # Boost if HTTP method matches the user's intent
+    if intent_method and method == intent_method:
+        score += 2
 
     return score
 
 
-# Main QA function
+# ── Main QA function ──────────────────────────────────────────────────────────
+
 def get_answer(question):
 
-    # Retrieve docs
+    # Retrieve docs via MMR
     docs = retriever.invoke(question)
 
-    # Extract keywords
+    # Detect what HTTP method the user likely wants
+    intent_method = detect_intent_method(question)
+
+    # Extract keywords from the question
     keywords = extract_keywords(question)
 
-    # Rerank docs
+    # Rerank by relevance score
     docs = sorted(
         docs,
-        key=lambda doc: score_document(doc, keywords),
+        key=lambda doc: score_document(doc, keywords, intent_method),
         reverse=True
     )
 
-    # Keep top 2 only
-    docs = docs[:2]
+    # Keep top 4 enriched docs (up from 2)
+    docs = docs[:4]
 
     # Build context
-    context = "\n\n".join(
-        [doc.page_content for doc in docs]
-    )
+    context = "\n\n---\n\n".join([doc.page_content for doc in docs])
 
     # Prompt
-    prompt = f"""
-You are Docster, an API documentation assistant.
+    prompt = f"""You are Docster, an expert API documentation assistant for the Stripe API.
 
-Answer the user's question ONLY using the provided context.
+Answer the developer's question using ONLY the provided documentation context below.
 
-Rules:
-- Prioritize the most relevant endpoint.
-- Avoid unrelated endpoints.
+Guidelines:
 - Be concise and developer-focused.
-- Use proper API terminology.
-- If answer is unavailable, say:
-  "I could not find this in the documentation."
+- Lead with the most relevant endpoint (METHOD /path).
+- Mention required parameters and important optional ones when relevant.
+- Describe the response briefly when useful.
+- Use proper API terminology and markdown formatting.
+- If the answer cannot be found in the context, say: "I could not find this in the Stripe documentation."
 
-Context:
+Documentation Context:
 {context}
 
-Question:
+Developer Question:
 {question}
 """
 
@@ -141,7 +186,8 @@ Question:
     }
 
 
-# Local testing
+# ── Local testing ─────────────────────────────────────────────────────────────
+
 if __name__ == "__main__":
 
     question = "How do I create a payment intent in Stripe?"
@@ -149,17 +195,11 @@ if __name__ == "__main__":
     result = get_answer(question)
 
     print("\n================ ANSWER ================\n")
-
     print(result["answer"])
 
     print("\n================ SOURCES ================\n")
-
     for i, doc in enumerate(result["sources"]):
-
         endpoint = doc.metadata.get("endpoint", "Unknown")
-        method = doc.metadata.get("method", "N/A")
-
-        print(f"\nSOURCE {i+1}")
-        print(f"{method} {endpoint}\n")
-
-        print(doc.page_content[:500])
+        method   = doc.metadata.get("method", "N/A")
+        print(f"\nSOURCE {i+1}: {method} {endpoint}")
+        print(doc.page_content[:600])
